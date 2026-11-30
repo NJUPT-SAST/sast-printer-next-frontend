@@ -103,10 +103,32 @@ export default function JobsModal({ onClose }: JobsModalProps) {
   }, [manualDuplexHook, fetchJobs]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- initial data fetch
-    fetchJobs();
-    const id = setInterval(() => fetchJobs(true), 8000);
-    return () => clearInterval(id);
+    let stopped = false;
+    let pending = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const poll = async (silent = true) => {
+      if (stopped || pending || document.hidden) return;
+      clearTimeout(timer);
+      pending = true;
+      await fetchJobs(silent);
+      pending = false;
+      if (!stopped && !document.hidden) {
+        timer = setTimeout(() => { void poll(); }, 8000);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) clearTimeout(timer);
+      else void poll();
+    };
+    void poll(false);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [fetchJobs]);
 
   const duplexActionInProgress = submittingDuplex || extendingDuplex;

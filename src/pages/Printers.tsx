@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useEffectEvent,
   useState,
   useRef,
   useMemo,
@@ -56,6 +57,7 @@ import { MAX_IMAGES, MAX_BATCH_FILES, type BatchType } from "@/lib/constants";
 import { track } from "@/lib/analytics";
 
 const PREVIEW_REQUEST_TIMEOUT_MS = 120_000;
+const PREVIEW_PAGE_BATCH = 8;
 
 interface ActiveJobWarning {
   type: string;
@@ -132,6 +134,8 @@ function PrinterContent() {
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewPageCount, setPreviewPageCount] = useState<number | null>(null);
   const [previewVersion, setPreviewVersion] = useState(0);
+  const previewPageDemand = useRef<((through?: number) => void) | null>(null);
+  const feishuPreview = useRef<{ id: string; url: string; version: number } | null>(null);
   const [copies, setCopies] = useState(1);
   const [scale, setScale] = useState(DEFAULT_SCALE);
   const [duplex, setDuplex] = useState("");
@@ -506,168 +510,143 @@ function PrinterContent() {
         : !!file
       : isValidFeishuUrl(feishuUrl);
 
+  const previewFile = sourceTab === "file"
+    ? (batchMode && batchType === "doc" ? batchFiles[Math.min(previewIndex, batchFiles.length - 1)] : file)
+    : null;
+  const previewImageFiles = sourceTab === "file" && batchMode && batchType === "image" && !previewFile
+    ? imageFiles
+    : null;
+  const previewLink = sourceTab === "feishu" && isValidFeishuUrl(feishuUrl) ? feishuUrl.trim() : "";
+  const loadMorePreview = useCallback(() => previewPageDemand.current?.(), []);
+  const selectedPreviewPage = selectedPages?.length ? Math.max(...selectedPages) : 0;
+  const initialPreviewPages = useEffectEvent(() => Math.max(PREVIEW_PAGE_BATCH, selectedPreviewPage));
+  const trackPreview = useEffectEvent((result: {
+    success: boolean;
+    durationMs?: number;
+    pageCount?: number;
+    errorType?: string;
+  }) => {
+    track.previewCompleted({
+      source: sourceTab,
+      batch: batchMode,
+      duplex: duplex as "off" | "auto" | "manual",
+      nup,
+      ...result,
+    });
+  });
+  const previewErrorMessage = useEffectEvent(async (err: unknown) => {
+    const response = (err as { response?: { status?: number; data?: unknown }; code?: string }) ?? {};
+    if (response.response?.status === 403) return { message: t("printer.feishuForbidden"), type: "network" };
+    if (response.code === "ECONNABORTED") return { message: apiErrMsg(err, t("printer.previewLoadFailed")), type: "timeout" };
+    const data = response.response?.data;
+    if (data instanceof Blob) {
+      try {
+        const body = JSON.parse(await data.text()) as { error?: string };
+        if (body.error) return { message: body.error, type: "conversion" };
+      } catch { /* fall back to the normal request error */ }
+    }
+    return { message: apiErrMsg(err, t("printer.previewLoadFailed")), type: "unknown" };
+  });
+
   useEffect(() => {
-    if (!hasDocument) {
-      setPreviewLoading(false); // eslint-disable-line react-hooks/set-state-in-effect -- reset preview state when document removed
+    const controller = new AbortController();
+    const { signal } = controller;
+    const startTime = performance.now();
+    let requestedThrough = initialPreviewPages();
+    let resume: (() => void) | undefined;
+    let displayed = false;
+    previewPageDemand.current = (through) => {
+      requestedThrough = through === undefined
+        ? requestedThrough + PREVIEW_PAGE_BATCH
+        : Math.max(requestedThrough, through);
+      resume?.();
+    };
+    const beforePage = async (page: number) => {
+      while (!signal.aborted && page > requestedThrough && typeof IntersectionObserver !== "undefined") {
+        await new Promise<void>((resolve) => { resume = resolve; });
+        resume = undefined;
+      }
+    };
+    feishuPreview.current = null;
+
+    const reset = () => {
       setPreviewError(null);
       setPreviewPageCount(null);
-      setPreviewPdfUrl((oldUrl) => {
-        if (oldUrl) URL.revokeObjectURL(oldUrl);
-        return null;
-      });
+      setPreviewPdfUrl(null);
       setPreviewImages([]);
       setPageDimensions([]);
-      return;
-    }
-
-    const controller = new AbortController();
-    const startTime = performance.now();
-
-    const fetchPreview = async () => {
-      setPreviewLoading(true);
-      setPreviewError(null);
-
-      try {
-        let response;
-
-        const idx = Math.min(previewIndex, batchFiles.length - 1);
-        let previewFile = batchMode ? batchFiles[idx] : file;
-        if (!previewFile && batchType === "image") {
-          const merged = await imagesToPdf(imageFiles);
-          previewFile = new File([merged], "preview.pdf", {
-            type: "application/pdf",
-          });
-        }
-        if (sourceTab === "file" && previewFile) {
-          const formData = new FormData();
-          formData.append("file", previewFile);
-          if (id) {
-            formData.append("printer_id", id);
-          }
-
-          response = await api.post("/jobs/preview", formData, {
-            headers: {
-              "Content-Type": "multipart/form-data",
-            },
-            responseType: "blob",
-            signal: controller.signal,
-            timeout: PREVIEW_REQUEST_TIMEOUT_MS,
-          });
-        } else {
-          response = await api.post(
-            "/jobs/preview/feishu",
-            { url: feishuUrl.trim() },
-            {
-              responseType: "blob",
-              signal: controller.signal,
-              timeout: PREVIEW_REQUEST_TIMEOUT_MS,
-            },
-          );
-        }
-
-        const blob = response.data as Blob;
-        const objectUrl = URL.createObjectURL(blob);
-        setPreviewPdfUrl((oldUrl) => {
-          if (oldUrl) URL.revokeObjectURL(oldUrl);
-          return objectUrl;
-        });
-        const {
-          totalPages,
-          images,
-          pageDimensions: dims,
-        } = await renderPdfToImages(blob);
-        setPreviewPageCount(totalPages);
-        setPreviewImages(images);
-        setPageDimensions(dims);
-
-        track.previewCompleted({
-          source: sourceTab,
-          batch: batchMode,
-          duplex: duplex as 'off' | 'auto' | 'manual',
-          nup,
-          success: true,
-          durationMs: Math.round(performance.now() - startTime),
-          pageCount: totalPages,
-        });
-      } catch (err: unknown) {
-        // Ignore cancellation errors from rapid file changes.
-        if (
-          typeof err === "object" &&
-          err !== null &&
-          "name" in err &&
-          err.name === "CanceledError"
-        ) {
-          return;
-        }
-
-        setPreviewImages([]);
-        setPageDimensions([]);
-        setPreviewPageCount(null);
-        setPreviewPdfUrl((oldUrl) => {
-          if (oldUrl) URL.revokeObjectURL(oldUrl);
-          return null;
-        });
-
-        let msg = t("printer.previewLoadFailed");
-        let errorType = 'unknown';
-        if (err instanceof Error) msg = err.message;
-        const anyErr = err as {
-          response?: { status?: number; data?: { error?: string } };
-          code?: string;
-        };
-        if (anyErr.code === 'ECONNABORTED' || anyErr.code === 'ERR_CANCELED') {
-          errorType = 'timeout';
-        } else if (anyErr.response?.status === 403) {
-          msg = t("printer.feishuForbidden");
-          errorType = 'network';
-        } else if (anyErr.response?.status === 415) {
-          errorType = 'unsupported';
-        } else if (anyErr.response?.data?.error) {
-          msg = anyErr.response.data.error;
-          errorType = 'conversion';
-        }
-        setPreviewError(msg);
-
-        track.previewCompleted({
-          source: sourceTab,
-          batch: batchMode,
-          duplex: duplex as 'off' | 'auto' | 'manual',
-          nup,
-          success: false,
-          errorType,
-        });
-      } finally {
-        setPreviewLoading(false);
+    };
+    const showPreview = ({ totalPages, images, pageDimensions }: Awaited<ReturnType<typeof renderPdfToImages>>) => {
+      if (signal.aborted) return;
+      setPreviewPageCount(totalPages);
+      setPreviewImages(images);
+      setPageDimensions(pageDimensions);
+      setPreviewLoading(false);
+      if (!displayed) {
+        displayed = true;
+        trackPreview({ success: true, durationMs: Math.round(performance.now() - startTime), pageCount: totalPages });
       }
     };
 
-    fetchPreview();
+    const fetchPreview = async () => {
+      reset();
+      if (!previewFile && !previewImageFiles?.length && !previewLink) {
+        setPreviewLoading(false);
+        return;
+      }
+      setPreviewLoading(true);
+      try {
+        const request = { responseType: "blob" as const, signal, timeout: PREVIEW_REQUEST_TIMEOUT_MS };
+        let response;
+        if (previewLink) {
+          response = await api.post("/jobs/preview/feishu", { url: previewLink }, request);
+        } else {
+          const upload = previewFile ?? new File([await imagesToPdf(previewImageFiles!)], "preview.pdf", {
+            type: "application/pdf",
+          });
+          signal.throwIfAborted();
+          const formData = new FormData();
+          formData.append("file", upload);
+          response = await api.post("/jobs/preview", formData, request);
+        }
+        signal.throwIfAborted();
+        const blob = response.data as Blob;
+        setPreviewPdfUrl(URL.createObjectURL(blob));
+        const previewID = response.headers["x-goprint-preview-id"];
+        if (previewLink && typeof previewID === "string" && previewID) {
+          feishuPreview.current = { id: previewID, url: previewLink, version: previewVersion };
+        }
+        const result = await renderPdfToImages(blob, { signal, onProgress: showPreview, beforePage });
+        signal.throwIfAborted();
+        showPreview(result);
+      } catch (err) {
+        if (signal.aborted) return;
+        const { message, type } = await previewErrorMessage(err);
+        if (signal.aborted) return;
+        reset();
+        feishuPreview.current = null;
+        setPreviewError(message);
+        trackPreview({ success: false, errorType: type });
+      } finally {
+        if (!signal.aborted) setPreviewLoading(false);
+      }
+    };
 
+    void fetchPreview();
     return () => {
       controller.abort();
+      resume?.();
+      previewPageDemand.current = null;
     };
-  }, [
-    hasDocument,
-    sourceTab,
-    file,
-    batchMode,
-    batchType,
-    batchFiles,
-    imageFiles,
-    previewIndex,
-    feishuUrl,
-    id,
-    previewVersion,
-    t,
-    duplex,
-    nup,
-  ]);
+  }, [previewFile, previewImageFiles, previewLink, previewVersion]);
+
+  useEffect(() => {
+    if (selectedPreviewPage) previewPageDemand.current?.(selectedPreviewPage);
+  }, [selectedPreviewPage]);
 
   useEffect(() => {
     return () => {
-      if (previewPdfUrl) {
-        URL.revokeObjectURL(previewPdfUrl);
-      }
+      if (previewPdfUrl) URL.revokeObjectURL(previewPdfUrl);
     };
   }, [previewPdfUrl]);
 
@@ -1347,6 +1326,10 @@ function PrinterContent() {
           scale: scaleParam,
           collate: collate === "true",
         };
+        const snapshot = feishuPreview.current;
+        if (snapshot && snapshot.url === body.url && snapshot.version === previewVersion) {
+          body.preview_id = snapshot.id;
+        }
         if (duplex !== "off") {
           body.duplex = true; // 飞书打印只需要传递boolean
         }
@@ -2605,9 +2588,12 @@ function PrinterContent() {
                 }
                 loading={previewLoading || merging}
                 error={previewError}
+                onMorePages={!selectedPages && previewImages.length < (previewPageCount ?? 0) ? loadMorePreview : undefined}
                 nup={nup === 1 ? undefined : nup}
                 nupDirection={nupDirection}
-                pageDimensions={pageDimensions}
+                pageDimensions={selectedPages
+                  ? selectedPages.filter((p) => previewImages[p - 1]).map((p) => pageDimensions[p - 1])
+                  : pageDimensions}
                 scale={scale}
                 fallbackNode={
                   <div className="flex-1 flex flex-col items-center justify-center text-gray-400 gap-2">
