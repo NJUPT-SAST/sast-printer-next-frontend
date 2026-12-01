@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import api from "@/lib/api";
 import { useTranslation } from "@/lib/i18n";
 import { apiErrMsg } from "@/lib/utils";
@@ -10,7 +10,7 @@ interface Printer {
   id: string;
   name: string;
   description: string;
-  status: "idle" | "processing" | "stopped";
+  status: "idle" | "processing" | "stopped" | "unavailable";
   model: string;
   location: string;
   duplex_mode: "auto" | "manual" | "off";
@@ -27,22 +27,31 @@ export default function PrinterList({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const [retryVersion, setRetryVersion] = useState(0);
+  const reportLoadError = useEffectEvent((err: unknown) => {
+    setError(apiErrMsg(err, t("error.fetchPrinters")));
+  });
+
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
     const fetchPrinters = async () => {
       try {
-        const response = await api.get("/printers");
+        const response = await api.get<{ printers: Printer[] }>("/printers", { signal, timeout: 12_000 });
+        if (signal.aborted) return;
         const printerList = response.data.printers || [];
         setPrinters(printerList);
         track.printerListViewed(printerList.length);
       } catch (err: unknown) {
-        setError(apiErrMsg(err, t("error.fetchPrinters")));
+        if (!signal.aborted) reportLoadError(err);
       } finally {
-        setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     };
 
-    fetchPrinters();
-  }, [t]);
+    void fetchPrinters();
+    return () => controller.abort();
+  }, [retryVersion]);
 
   const getStatusColor = (status: string) => {
     switch (status) {
@@ -56,48 +65,6 @@ export default function PrinterList({
         return "bg-gray-100 text-gray-800";
     }
   };
-
-  if (loading) {
-    return (
-      <div className="p-4 space-y-4 max-w-6xl mx-auto w-full">
-        <div className="h-8 bg-gray-200 rounded w-1/4 mb-6 animate-pulse"></div>
-        <div className="grid gap-4 sm:grid-cols-2">
-          {[1, 2, 3].map((i) => (
-            <div
-              key={i}
-              className="animate-pulse bg-white p-6 rounded-xl border border-gray-100 shadow-sm"
-            >
-              <div className="flex space-x-3 mb-4">
-                <div className="w-10 h-10 bg-gray-200 rounded-lg"></div>
-                <div className="flex-1">
-                  <div className="h-5 bg-gray-200 rounded w-1/2 mb-2"></div>
-                  <div className="h-4 bg-gray-200 rounded w-1/3"></div>
-                </div>
-              </div>
-              <div className="space-y-2 mt-4">
-                <div className="h-4 bg-gray-200 rounded w-3/4"></div>
-                <div className="h-4 bg-gray-200 rounded w-1/2"></div>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div className="p-4 max-w-6xl mx-auto mt-4 w-full">
-        <div className="bg-red-50 p-4 rounded-xl flex items-start space-x-3 text-red-700 border border-red-100 shadow-sm">
-          <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5" />
-          <div>
-            <h3 className="font-medium text-lg">{t("error.loadPrinters")}</h3>
-            <p className="mt-1 text-red-600">{error}</p>
-          </div>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className="max-w-6xl mx-auto p-4 sm:p-6 w-full">
@@ -128,7 +95,49 @@ export default function PrinterList({
         </button>
       </div>
 
-      {printers.length === 0 ? (
+      {loading ? (
+        <div aria-busy="true" aria-label={t("home.loadingPrinters")}>
+          <div className="grid gap-4 sm:grid-cols-2">
+            {[1, 2, 3].map((i) => (
+              <div
+                key={i}
+                className="animate-pulse bg-white p-6 rounded-xl border border-gray-100 shadow-sm"
+              >
+                <div className="flex space-x-3 mb-4">
+                  <div className="w-10 h-10 bg-gray-200 rounded-lg"></div>
+                  <div className="flex-1">
+                    <div className="h-5 bg-gray-200 rounded w-1/2 mb-2"></div>
+                    <div className="h-4 bg-gray-200 rounded w-1/3"></div>
+                  </div>
+                </div>
+                <div className="space-y-2 mt-4">
+                  <div className="h-4 bg-gray-200 rounded w-3/4"></div>
+                  <div className="h-4 bg-gray-200 rounded w-1/2"></div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : error ? (
+        <div role="alert" className="bg-red-50 p-4 rounded-xl flex items-start space-x-3 text-red-700 border border-red-100 shadow-sm">
+          <AlertCircle aria-hidden="true" className="w-5 h-5 flex-shrink-0 mt-0.5" />
+          <div>
+            <h2 className="font-medium text-lg">{t("error.loadPrinters")}</h2>
+            <p className="mt-1">{error}</p>
+            <button
+              type="button"
+              className="mt-2 text-sm font-medium underline"
+              onClick={() => {
+                setError(null);
+                setLoading(true);
+                setRetryVersion((value) => value + 1);
+              }}
+            >
+              {t("common.retry")}
+            </button>
+          </div>
+        </div>
+      ) : printers.length === 0 ? (
         <div className="text-center py-16 bg-white rounded-2xl border border-gray-200 shadow-sm mt-8">
           <PrinterIcon className="w-16 h-16 mx-auto text-gray-300 mb-4" />
           <h3 className="text-lg font-medium text-gray-900">
@@ -141,7 +150,7 @@ export default function PrinterList({
           {printers.map((printer) => (
             <Link
               key={printer.id}
-              to={`/printers?id=${printer.id}`}
+              to={`/printers?id=${encodeURIComponent(printer.id)}`}
               className="block group"
             >
               <div className="bg-white p-5 rounded-2xl border border-gray-200 shadow-sm hover:shadow-md hover:border-blue-300 transition-all duration-200 relative overflow-hidden h-full">

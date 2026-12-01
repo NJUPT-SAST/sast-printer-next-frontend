@@ -220,7 +220,7 @@ export default function ScannerPage() {
   const [selectedFilters, setSelectedFilters] = useState<string[]>([]);
 
   const [files, setFiles] = useState<ScanFile[]>([]);
-  const [loadingFiles, setLoadingFiles] = useState(false);
+  const [loadingFiles, setLoadingFiles] = useState(true);
   const [errorFiles, setErrorFiles] = useState(false);
 
   const [isFileListModalOpen, setIsFileListModalOpen] = useState(false);
@@ -248,25 +248,21 @@ export default function ScannerPage() {
       setLoadingContext(true);
       setErrorContext(false);
 
-      let mapping: Record<string, string> | null = null;
-      try {
-        const res = await fetch("/scannerMapping.json");
-        if (res.ok) {
-          mapping = await res.json();
-        }
-      } catch (e) {
-        console.warn("Could not load scannerMapping.json", e);
-      }
-
-      const contextData = await fetchContext();
+      const mappingRequest = fetch("/scannerMapping.json")
+        .then(async (res): Promise<Record<string, string> | null> => res.ok ? await res.json() : null)
+        .catch((err: unknown) => {
+          console.warn("Could not load scannerMapping.json", err);
+          return null;
+        });
+      const [contextData, mapping] = await Promise.all([fetchContext(), mappingRequest]);
       let devs = contextData.devices;
       setPaperSizes(contextData.paperSizes);
 
       if (mapping) {
-        devs = devs.filter((d: Scanner) => mapping![d.id] || mapping![d.name]);
+        devs = devs.filter((d: Scanner) => mapping[d.id] || mapping[d.name]);
         devs = devs.map((d: Scanner) => ({
           ...d,
-          name: mapping![d.id] || mapping![d.name] || d.name,
+          name: mapping[d.id] || mapping[d.name] || d.name,
         }));
       }
 
@@ -296,10 +292,9 @@ export default function ScannerPage() {
 
   useEffect(() => {
     const init = async () => {
-      await loadDevices();
-      await fetchFiles();
+      await Promise.all([loadDevices(), fetchFiles()]);
     };
-    init();
+    void init();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1114,7 +1109,12 @@ export default function ScannerPage() {
                 <div className="text-sm text-red-500">
                   {t("scanner.errorFiles") || "Failed to load files"}
                 </div>
-              ) : files.length === 0 && !loadingFiles ? (
+              ) : loadingFiles && files.length === 0 ? (
+                <div role="status" className="flex items-center gap-2 text-sm text-gray-500">
+                  <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin" />
+                  {t("scanner.loadingFiles")}
+                </div>
+              ) : files.length === 0 ? (
                 <div className="text-sm text-gray-500">
                   {t("scanner.noFiles") || "No files found"}
                 </div>

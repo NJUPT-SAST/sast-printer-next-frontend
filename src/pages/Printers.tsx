@@ -58,6 +58,7 @@ import { track } from "@/lib/analytics";
 
 const PREVIEW_REQUEST_TIMEOUT_MS = 120_000;
 const PREVIEW_PAGE_BATCH = 8;
+const BASIC_FILE_TYPES = ["pdf", "jpg", "jpeg", "png"];
 
 interface ActiveJobWarning {
   type: string;
@@ -110,21 +111,21 @@ const FEISHU_DEFAULT_SCALE = 90;
 const MIN_SCALE = 10;
 const MAX_SCALE = 400;
 
-function PrinterContent() {
+function PrinterContent({ id }: { id: string | null }) {
   const { t } = useTranslation();
   const { toast, confirm } = useUi();
   const router = useNavigate();
-  const [searchParams] = useSearchParams();
-  const id = searchParams.get("id");
 
   const [printer, setPrinter] = useState<PrinterInfo | null>(null);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [retryVersion, setRetryVersion] = useState(0);
+  const [jobWarning, setJobWarning] = useState<ActiveJobWarning | null>(null);
+  const [warningLoading, setWarningLoading] = useState(Boolean(id));
+  const printerLoading = !printer && !error;
+  const activeJobWarning = jobWarning ?? printer?.active_job_warning;
 
   const [file, setFile] = useState<File | null>(null);
-  const [supportedFileTypes, setSupportedFileTypes] = useState<string[]>([
-    "pdf",
-  ]);
+  const [supportedFileTypes, setSupportedFileTypes] = useState(BASIC_FILE_TYPES);
   const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
   const [previewImages, setPreviewImages] = useState<string[]>([]);
   const [pageDimensions, setPageDimensions] = useState<
@@ -377,6 +378,7 @@ function PrinterContent() {
         : printedSourcePages;
   const isDuplexDisabled =
     effectiveSheetCount !== null && effectiveSheetCount <= 1;
+  const cannotUseDuplex = !printer || printer.duplex_mode === "off" || isDuplexDisabled;
   const isNupDisabled =
     (previewPageCount !== null && previewPageCount <= 1) ||
     (selectedPageCount !== null && selectedPageCount <= 1);
@@ -689,10 +691,10 @@ function PrinterContent() {
   }, [duplex, isDuplexDisabled]);
 
   useEffect(() => {
-    if (duplex !== "" && !isDuplexDisabled) {
+    if (duplex !== "" && !isDuplexDisabled && printer?.duplex_mode !== "off") {
       localStorage.setItem("duplex_preference", duplex);
     }
-  }, [duplex, isDuplexDisabled]);
+  }, [duplex, isDuplexDisabled, printer?.duplex_mode]);
 
   useEffect(() => {
     if (isNupDisabled && nup !== 1) {
@@ -701,100 +703,73 @@ function PrinterContent() {
   }, [isNupDisabled, nup]);
 
   useEffect(() => {
-    const fetchSupportedFileTypes = async () => {
-      try {
-        const response = await api.get<SupportedFileTypesResponse>(
-          "/jobs/supported-file-types",
-        );
-        const types = (response.data.supported_file_types || [])
-          .map((item) =>
-            String(item || "")
-              .trim()
-              .toLowerCase(),
-          )
+    if (!id) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api.get<SupportedFileTypesResponse>("/jobs/supported-file-types", { signal, timeout: 10_000 })
+      .then(({ data }) => {
+        if (signal.aborted) return;
+        const types = (data.supported_file_types ?? [])
+          .map((type) => type.trim().toLowerCase())
           .filter(Boolean);
+        if (types.length > 0) setSupportedFileTypes([...new Set(types)]);
+      })
+      .catch(() => {}); // PDF and common images remain available.
+    return () => controller.abort();
+  }, [id]);
 
-        const uniqueTypes = Array.from(new Set(types));
-        setSupportedFileTypes(uniqueTypes.length > 0 ? uniqueTypes : ["pdf"]);
-      } catch {
-        setSupportedFileTypes(["pdf"]);
-      }
-    };
+  const applyPrinter = useEffectEvent((info: PrinterInfo) => {
+    const saved = localStorage.getItem("duplex_preference");
+    const preferred = saved === "true" ? "long-edge" : saved;
+    setDuplex((current) =>
+      info.duplex_mode === "off" || isDuplexDisabled ? "off" : current || preferred || "long-edge",
+    );
+    setPrinter(info);
+  });
 
-    const fetchPrinter = async () => {
-      try {
-        const response = await api.get<PrinterInfo>(`/printers/${id}`);
-        const printerInfo = response.data;
-        setPrinter(printerInfo);
-        const saved = localStorage.getItem("duplex_preference");
-        // 兼容旧值 "true"，转换为 "long-edge"
-        const normalizedDuplex = saved === "true" ? "long-edge" : saved;
-        // 如果没有保存的偏好，根据打印机能力设置智能默认值
-        const defaultDuplex = printerInfo.duplex_mode !== "off" ? "long-edge" : "off";
-        setDuplex(normalizedDuplex ?? defaultDuplex);
+  const showPrinterError = useEffectEvent((err: unknown) => {
+    setError(apiErrMsg(err, t("printer.detailsFailed")));
+  });
 
-        track.printerViewed(
-          printerInfo.id,
-          printerInfo.duplex_mode,
-          !!printerInfo.active_job_warning
-        );
+  const trackPrinterView = useEffectEvent((info: PrinterInfo, warning: ActiveJobWarning | null) => {
+    track.printerViewed(info.id, info.duplex_mode, !!(warning ?? info.active_job_warning));
+  });
 
-        const warning = printerInfo.active_job_warning;
-        if (warning) {
-          const warningKey = activeJobWarningKey(id, warning);
-          if (!acknowledgedPrinterWarningsRef.current.has(warningKey)) {
-            const userName = activeJobWarningUser(warning);
-            const warningType = warning.type === 'manual_duplex_hook' ? 'manual_duplex' : 'printing';
+  useEffect(() => {
+    if (!id) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const path = `/printers/${encodeURIComponent(id)}`;
+    const details = api.get<PrinterInfo>(path, {
+      params: { include_active_job_warning: false },
+      signal,
+      timeout: 12_000,
+    }).then(({ data }) => {
+      if (!signal.aborted) applyPrinter(data);
+      return data;
+    }).catch((err: unknown) => {
+      if (!signal.aborted) showPrinterError(err);
+      return null;
+    });
 
-            track.printerActiveWarningShown(printerInfo.id, warningType);
-
-            confirm({
-              title: t("printer.activeJobWarningTitle"),
-              message: (
-                <div className="space-y-2">
-                  <p className="font-semibold text-gray-900">
-                    {t("printer.activeJobWarningLead", {
-                      user: userName || t("printer.activeJobWarningSomeone"),
-                    })}
-                  </p>
-                  <p>{t("printer.activeJobWarningFalsePositive")}</p>
-                  <p>{t("printer.activeJobWarningInstruction")}</p>
-                </div>
-              ),
-              confirmText: t("printer.ignoreAndPrint"),
-              cancelText: t("printer.warningBack"),
-              onConfirm: () => {
-                acknowledgedPrinterWarningsRef.current.add(warningKey);
-                track.printerActiveWarningIgnored(printerInfo.id, warningType);
-              },
-              onCancel: () => {
-                track.printerActiveWarningBack(printerInfo.id, warningType);
-                router("/printers");
-              },
-            });
-          }
+    const warning = api.get<{ active_job_warning: ActiveJobWarning | null }>(
+      `${path}/active-job-warning`,
+      { signal, timeout: 12_000 },
+    ).then(({ data }) => data.active_job_warning ?? null)
+      .catch(() => null)
+      .then((value) => {
+        if (!signal.aborted) {
+          setJobWarning(value);
+          setWarningLoading(false);
         }
-      } catch (err: unknown) {
-        setError(apiErrMsg(err, t("error.fetchPrinters")));
-      } finally {
-        setLoading(false);
-      }
-    };
+        return value;
+      });
 
-    const init = async () => {
-      setLoading(true);
-      setPrinter(null);
-      setError(null);
-      if (id) {
-        await fetchPrinter();
-      } else {
-        setLoading(false);
-      }
-      await fetchSupportedFileTypes();
-    };
-
-    init();
-  }, [confirm, id, router, t]);
+    void Promise.all([details, warning]).then(([info, active]) => {
+      if (!signal.aborted && info) trackPrinterView(info, active);
+    });
+    return () => controller.abort();
+  }, [id, retryVersion]);
 
   const handleAddImages = (incoming: File[]) => {
     const valid = incoming.filter(isImageFile);
@@ -1182,8 +1157,7 @@ function PrinterContent() {
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitPrint = async () => {
     if (!hasDocument) {
       toast({ message: t("printer.tapToSelect"), type: "error" });
       return;
@@ -1694,29 +1668,45 @@ function PrinterContent() {
     downloadFile(previewPdfUrl, filename);
   };
 
-  if (loading) {
-    return (
-      <div className="flex h-screen items-center justify-center">
-        <Loader2 className="w-8 h-8 animate-spin text-blue-500" />
-      </div>
-    );
-  }
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!printer || submitBtnDisabled) return;
+    const warning = activeJobWarning;
+    const warningKey = warning && activeJobWarningKey(id, warning);
+    if (!warning || !warningKey || acknowledgedPrinterWarningsRef.current.has(warningKey)) {
+      void submitPrint();
+      return;
+    }
 
-  if (id && (error || !printer)) {
-    return (
-      <div className="p-4 max-w-2xl mx-auto mt-8">
-        <div className="bg-red-50 text-red-700 p-4 rounded-xl border border-red-100">
-          <p className="font-medium">{error || t("home.noPrinters")}</p>
-          <button
-            onClick={() => router("/")}
-            className="mt-3 text-sm underline hover:text-red-800"
-          >
-            ← {t("printer.back")}
-          </button>
+    const warningType = warning.type === "manual_duplex_hook" || warning.type === "manual_duplex"
+      ? "manual_duplex" : "printing";
+    track.printerActiveWarningShown(printer.id, warningType);
+    confirm({
+      title: t("printer.activeJobWarningTitle"),
+      message: (
+        <div className="space-y-2">
+          <p className="font-semibold text-gray-900">
+            {t("printer.activeJobWarningLead", {
+              user: activeJobWarningUser(warning) || t("printer.activeJobWarningSomeone"),
+            })}
+          </p>
+          <p>{t("printer.activeJobWarningFalsePositive")}</p>
+          <p>{t("printer.activeJobWarningInstruction")}</p>
         </div>
-      </div>
-    );
-  }
+      ),
+      confirmText: t("printer.ignoreAndPrint"),
+      cancelText: t("printer.warningBack"),
+      onConfirm: () => {
+        acknowledgedPrinterWarningsRef.current.add(warningKey);
+        track.printerActiveWarningIgnored(printer.id, warningType);
+        void submitPrint();
+      },
+      onCancel: () => {
+        track.printerActiveWarningBack(printer.id, warningType);
+        router("/printers");
+      },
+    });
+  };
 
   if (!id) {
     return (
@@ -1729,7 +1719,10 @@ function PrinterContent() {
     );
   }
 
+  const checkingPrinter = printerLoading || (!!printer && warningLoading);
   const submitBtnDisabled =
+    !printer ||
+    warningLoading ||
     !hasDocument ||
     submitting ||
     duplex === "" ||
@@ -1757,6 +1750,11 @@ function PrinterContent() {
         {t("printer.submitting")}
       </>
     )
+  ) : checkingPrinter ? (
+    <>
+      <Loader2 aria-hidden="true" className="w-5 h-5 mr-2 animate-spin" />
+      {t(printerLoading ? "printer.loadingDetails" : "printer.checkingActiveJobs")}
+    </>
   ) : (
     <>
       <PrinterIcon className="w-5 h-5 mr-2" />
@@ -1859,11 +1857,35 @@ function PrinterContent() {
             </div>
             <div>
               <h1 className="text-2xl font-bold text-gray-900">
-                {printer?.name}
+                {printer?.name || id}
               </h1>
-              <p className="text-gray-500 mt-1">
-                {printer?.location} &bull; {printer?.model}
-              </p>
+              {printerLoading && (
+                <p role="status" className="mt-1 flex items-center gap-2 text-sm text-gray-500">
+                  <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin" />
+                  {t("printer.loadingDetails")}
+                </p>
+              )}
+              {error && (
+                <div className="mt-1 text-sm text-red-700">
+                  <p role="alert">{error}</p>
+                  <button
+                    type="button"
+                    className="mt-1 font-medium underline"
+                    onClick={() => {
+                      setError(null);
+                      setWarningLoading(true);
+                      setRetryVersion((value) => value + 1);
+                    }}
+                  >
+                    {t("common.retry")}
+                  </button>
+                </div>
+              )}
+              {printer && (printer.location || printer.model) && (
+                <p className="text-gray-500 mt-1">
+                  {[printer.location, printer.model].filter(Boolean).join(" • ")}
+                </p>
+              )}
               {printer?.description && (
                 <p className="text-sm text-gray-400 mt-2">
                   {printer.description}
@@ -1993,6 +2015,7 @@ function PrinterContent() {
                       >
                         <input
                           type="file"
+                          aria-label={t("printer.tabUploadFile")}
                           accept={acceptValue}
                           multiple
                           className="hidden"
@@ -2456,7 +2479,7 @@ function PrinterContent() {
                   </label>
 
                   <label
-                    className={`flex flex-col items-center justify-center py-3 px-3 border rounded-xl cursor-pointer transition-colors ${duplex === "long-edge" ? "border-blue-500 bg-blue-50" : "border-gray-200 hover:bg-gray-50"} ${printer?.duplex_mode === "off" || isDuplexDisabled ? "opacity-50 cursor-not-allowed" : ""}`}
+                    className={`flex flex-col items-center justify-center py-3 px-3 border rounded-xl cursor-pointer transition-colors ${duplex === "long-edge" ? "border-blue-500 bg-blue-50" : "border-gray-200 hover:bg-gray-50"} ${cannotUseDuplex ? "opacity-50 cursor-not-allowed" : ""}`}
                   >
                     <input
                       type="radio"
@@ -2465,7 +2488,7 @@ function PrinterContent() {
                       checked={duplex === "long-edge"}
                       onChange={() => setDuplex("long-edge")}
                       disabled={
-                        printer?.duplex_mode === "off" || isDuplexDisabled
+                        cannotUseDuplex
                       }
                       className="sr-only"
                     />
@@ -2473,17 +2496,15 @@ function PrinterContent() {
                     <span className="text-sm font-medium text-gray-900">
                       {t("printer.longEdge")}
                     </span>
-                    <span className="text-xs text-gray-500 mt-0.5">
-                      {t(
-                        printer?.duplex_mode === "auto"
-                          ? "printer.auto"
-                          : "printer.manual",
-                      )}
-                    </span>
+                    {printer && printer.duplex_mode !== "off" && (
+                      <span className="text-xs text-gray-500 mt-0.5">
+                        {t(printer.duplex_mode === "auto" ? "printer.auto" : "printer.manual")}
+                      </span>
+                    )}
                   </label>
 
                   <label
-                    className={`flex flex-col items-center justify-center py-3 px-3 border rounded-xl cursor-pointer transition-colors ${duplex === "short-edge" ? "border-blue-500 bg-blue-50" : "border-gray-200 hover:bg-gray-50"} ${printer?.duplex_mode === "off" || isDuplexDisabled ? "opacity-50 cursor-not-allowed" : ""}`}
+                    className={`flex flex-col items-center justify-center py-3 px-3 border rounded-xl cursor-pointer transition-colors ${duplex === "short-edge" ? "border-blue-500 bg-blue-50" : "border-gray-200 hover:bg-gray-50"} ${cannotUseDuplex ? "opacity-50 cursor-not-allowed" : ""}`}
                   >
                     <input
                       type="radio"
@@ -2492,7 +2513,7 @@ function PrinterContent() {
                       checked={duplex === "short-edge"}
                       onChange={() => setDuplex("short-edge")}
                       disabled={
-                        printer?.duplex_mode === "off" || isDuplexDisabled
+                        cannotUseDuplex
                       }
                       className="sr-only"
                     />
@@ -2500,13 +2521,11 @@ function PrinterContent() {
                     <span className="text-sm font-medium text-gray-900">
                       {t("printer.shortEdge")}
                     </span>
-                    <span className="text-xs text-gray-500 mt-0.5">
-                      {t(
-                        printer?.duplex_mode === "auto"
-                          ? "printer.auto"
-                          : "printer.manual",
-                      )}
-                    </span>
+                    {printer && printer.duplex_mode !== "off" && (
+                      <span className="text-xs text-gray-500 mt-0.5">
+                        {t(printer.duplex_mode === "auto" ? "printer.auto" : "printer.manual")}
+                      </span>
+                    )}
                   </label>
                 </div>
                 {isDuplexDisabled && (
@@ -2623,6 +2642,8 @@ function PrinterContent() {
 }
 
 export default function PrinterPage() {
+  const [searchParams] = useSearchParams();
+  const id = searchParams.get("id");
   return (
     <Suspense
       fallback={
@@ -2631,7 +2652,7 @@ export default function PrinterPage() {
         </div>
       }
     >
-      <PrinterContent />
+      <PrinterContent key={id ?? ""} id={id} />
     </Suspense>
   );
 }
