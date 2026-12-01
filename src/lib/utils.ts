@@ -1,4 +1,5 @@
 import axios, { type AxiosInstance } from "axios";
+import { reportApiError } from "./errorAnalytics";
 
 export const getFileExtension = (fileName: string): string => {
   const parts = fileName.split(".");
@@ -11,7 +12,9 @@ export const apiErrMsg = (err: unknown, fallback: string): string => {
     response?: { data?: { error?: string } };
     message?: string;
   };
-  return e?.response?.data?.error ?? e?.message ?? fallback;
+  const message = e?.response?.data?.error ?? e?.message ?? fallback;
+  const id = axios.isAxiosError(err) ? err.response?.headers?.["x-request-id"] : undefined;
+  return typeof id === "string" && /^[a-f0-9]{32}$/i.test(id) ? message + " [" + id + "]" : message;
 };
 
 export const parseGMTDate = (dateStr: string): Date =>
@@ -43,6 +46,7 @@ export const createApiClient = (baseURL: string): AxiosInstance => {
                                      requestUrl.includes('/auth/config');
 
         if (isAuthCheckEndpoint) {
+          void reportApiError(error);
           return Promise.reject(error);
         }
 
@@ -52,8 +56,11 @@ export const createApiClient = (baseURL: string): AxiosInstance => {
           return client(error.config);
         }
         // Session expired, redirect to login
+        void reportApiError(error);
         window.location.href = "/";
+        return Promise.reject(error);
       }
+      void reportApiError(error);
       return Promise.reject(error);
     },
   );
