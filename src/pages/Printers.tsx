@@ -98,6 +98,18 @@ const activeJobWarningKey = (
 const activeJobWarningUser = (warning: ActiveJobWarning) =>
   warning.user_name?.trim() || "";
 
+function renderBoldMarkup(text: string) {
+  return text.split(/(\*\*[^*]+\*\*)/g).map((part, idx) =>
+    part.startsWith("**") && part.endsWith("**") && part.length > 4 ? (
+      <strong key={idx} className="font-semibold text-gray-900">
+        {part.slice(2, -2)}
+      </strong>
+    ) : (
+      part
+    ),
+  );
+}
+
 interface SupportedFileTypesResponse {
   supported_file_types: string[];
   count: number;
@@ -121,9 +133,9 @@ function PrinterContent({ id }: { id: string | null }) {
   const [retryVersion, setRetryVersion] = useState(0);
   const [jobWarning, setJobWarning] = useState<ActiveJobWarning | null>(null);
   const [warningLoading, setWarningLoading] = useState(Boolean(id));
+  const [checkingBeforeSubmit, setCheckingBeforeSubmit] = useState(false);
   const printerLoading = !printer && !error;
   const activeJobWarning = jobWarning ?? printer?.active_job_warning;
-
   const [file, setFile] = useState<File | null>(null);
   const [supportedFileTypes, setSupportedFileTypes] = useState(BASIC_FILE_TYPES);
   const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
@@ -1668,10 +1680,28 @@ function PrinterContent({ id }: { id: string | null }) {
     downloadFile(previewPdfUrl, filename);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const fetchLatestActiveJobWarning = async (printerId: string): Promise<ActiveJobWarning | null> => {
+    const path = `/printers/${encodeURIComponent(printerId)}/active-job-warning`;
+    try {
+      const { data } = await api.get<{ active_job_warning: ActiveJobWarning | null }>(path, {
+        timeout: 12_000,
+      });
+      const value = data.active_job_warning ?? null;
+      setJobWarning(value);
+      return value;
+    } catch {
+      return activeJobWarning ?? null;
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!printer || submitBtnDisabled) return;
-    const warning = activeJobWarning;
+    if (!printer || !id || submitBtnDisabled) return;
+
+    setCheckingBeforeSubmit(true);
+    const warning = await fetchLatestActiveJobWarning(id);
+    setCheckingBeforeSubmit(false);
+
     const warningKey = warning && activeJobWarningKey(id, warning);
     if (!warning || !warningKey || acknowledgedPrinterWarningsRef.current.has(warningKey)) {
       void submitPrint();
@@ -1680,16 +1710,22 @@ function PrinterContent({ id }: { id: string | null }) {
 
     const warningType = warning.type === "manual_duplex_hook" || warning.type === "manual_duplex"
       ? "manual_duplex" : "printing";
+    const detailKey = warningType === "manual_duplex"
+      ? "printer.activeJobWarningManualDuplexDetail"
+      : "printer.activeJobWarningPrintingDetail";
     track.printerActiveWarningShown(printer.id, warningType);
     confirm({
       title: t("printer.activeJobWarningTitle"),
       message: (
         <div className="space-y-2">
-          <p className="font-semibold text-gray-900">
-            {t("printer.activeJobWarningLead", {
-              user: activeJobWarningUser(warning) || t("printer.activeJobWarningSomeone"),
-            })}
+          <p className="text-gray-900">
+            {renderBoldMarkup(
+              t("printer.activeJobWarningLead", {
+                user: activeJobWarningUser(warning) || t("printer.activeJobWarningSomeone"),
+              }),
+            )}
           </p>
+          <p>{renderBoldMarkup(t(detailKey))}</p>
           <p>{t("printer.activeJobWarningFalsePositive")}</p>
           <p>{t("printer.activeJobWarningInstruction")}</p>
         </div>
@@ -1719,16 +1755,16 @@ function PrinterContent({ id }: { id: string | null }) {
     );
   }
 
-  const checkingPrinter = printerLoading || (!!printer && warningLoading);
+  const checkingPrinter = printerLoading || (!!printer && (warningLoading || checkingBeforeSubmit));
   const submitBtnDisabled =
     !printer ||
     warningLoading ||
+    checkingBeforeSubmit ||
     !hasDocument ||
     submitting ||
     duplex === "" ||
     (batchMode ? false : merging) ||
     (batchMode ? false : previewLoading);
-
   const submitBtnClass = `w-full flex justify-center items-center py-3.5 px-4 border border-transparent rounded-xl shadow-sm text-base font-medium text-white transition-all ${
     submitBtnDisabled
       ? "bg-blue-300 cursor-not-allowed"

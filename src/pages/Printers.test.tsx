@@ -3,10 +3,11 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { LanguageProvider } from "@/lib/i18n";
 import PrinterPage from "./Printers";
 
-const { get, confirm } = vi.hoisted(() => ({ get: vi.fn(), confirm: vi.fn() }));
-vi.mock("@/lib/api", () => ({ default: { get } }));
+const { get, post, confirm } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), confirm: vi.fn() }));
+vi.mock("@/lib/api", () => ({ default: { get, post } }));
 vi.mock("@/components/ui-context", () => ({ useUi: () => ({ confirm, toast: vi.fn() }) }));
 vi.mock("@/components/DocumentPreview", () => ({
   DocumentPreview: () => null,
@@ -14,7 +15,6 @@ vi.mock("@/components/DocumentPreview", () => ({
     images: [], dimensions: [], pageCount: 2, loadMore: vi.fn(),
   }),
 }));
-
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: Error) => void;
@@ -72,5 +72,88 @@ it("keeps the selected document available while details are retried and checks w
   await waitFor(() => expect(print).toBeEnabled());
   expect(confirm).not.toHaveBeenCalled();
   fireEvent.click(print);
-  expect(confirm).toHaveBeenCalledOnce();
+  await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+});
+
+it("re-checks active job warnings on submit and renders bold username and manual-duplex detail", async () => {
+  let warningCalls = 0;
+  const submitCheck = deferred<{
+    data: { active_job_warning: { type: string; job_id: string; user_name: string } };
+  }>();
+  get.mockImplementation((path: string) => {
+    if (path === "/jobs/supported-file-types") {
+      return Promise.resolve({ data: { supported_file_types: ["pdf"] } });
+    }
+    if (path.endsWith("/active-job-warning")) {
+      warningCalls += 1;
+      return warningCalls === 1
+        ? Promise.resolve({ data: { active_job_warning: null } })
+        : submitCheck.promise;
+    }
+    return Promise.resolve({ data: { id: "queue", name: "Office queue", duplex_mode: "manual" } });
+  });
+  localStorage.setItem("lang", "zh");
+  render(
+    <LanguageProvider>
+      <MemoryRouter initialEntries={["/printers?id=queue"]}><PrinterPage /></MemoryRouter>
+    </LanguageProvider>,
+  );
+
+  const input = await screen.findByLabelText("上传文件");
+  fireEvent.change(input, { target: { files: [new File(["pdf"], "example.pdf", { type: "application/pdf" })] } });
+  const print = screen.getAllByRole("button", { name: "提交打印任务" })[0];
+  await waitFor(() => expect(print).toBeEnabled());
+
+  fireEvent.click(print);
+  await waitFor(() => expect(warningCalls).toBe(2));
+  expect(confirm).not.toHaveBeenCalled();
+
+  await act(async () =>
+    submitCheck.resolve({
+      data: { active_job_warning: { type: "manual_duplex", job_id: "99", user_name: "张三" } },
+    }),
+  );
+  await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+
+  const messageNode = confirm.mock.calls[0][0].message;
+  const { container } = render(messageNode);
+  const strongs = Array.from(container.querySelectorAll("strong")).map((el) => el.textContent);
+  expect(strongs).toEqual(["张三", "手动双面翻面"]);
+  expect(container.textContent).toContain("查询到 张三 正在使用这台打印机。");
+  expect(container.textContent).toContain("对方貌似正在手动双面翻面，不建议插入任务，否则纸张会混叠。");
+  expect(post.mock.calls.filter(([url]) => String(url).startsWith("/jobs?"))).toHaveLength(0);
+});
+
+it("renders printing detail copy when active warning is a normal printing job", async () => {
+  get.mockImplementation((path: string) => {
+    if (path === "/jobs/supported-file-types") {
+      return Promise.resolve({ data: { supported_file_types: ["pdf"] } });
+    }
+    if (path.endsWith("/active-job-warning")) {
+      return Promise.resolve({
+        data: { active_job_warning: { type: "printing", job_id: "100", user_name: "李四" } },
+      });
+    }
+    return Promise.resolve({ data: { id: "queue", name: "Office queue", duplex_mode: "auto" } });
+  });
+  localStorage.setItem("lang", "zh");
+  render(
+    <LanguageProvider>
+      <MemoryRouter initialEntries={["/printers?id=queue"]}><PrinterPage /></MemoryRouter>
+    </LanguageProvider>,
+  );
+
+  const input = await screen.findByLabelText("上传文件");
+  fireEvent.change(input, { target: { files: [new File(["pdf"], "example.pdf", { type: "application/pdf" })] } });
+  const print = screen.getAllByRole("button", { name: "提交打印任务" })[0];
+  await waitFor(() => expect(print).toBeEnabled());
+
+  fireEvent.click(print);
+  await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+
+  const { container } = render(confirm.mock.calls[0][0].message);
+  const strongs = Array.from(container.querySelectorAll("strong")).map((el) => el.textContent);
+  expect(strongs).toEqual(["李四", "正在打印中"]);
+  expect(container.textContent).toContain("查询到 李四 正在使用这台打印机。");
+  expect(container.textContent).toContain("对方的任务貌似正在打印中，或是对方的任务打印时缺纸/卡纸导致任务阻塞，不建议插入任务。");
 });
