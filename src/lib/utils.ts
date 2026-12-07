@@ -7,12 +7,18 @@ export const getFileExtension = (fileName: string): string => {
   return parts[parts.length - 1].toLowerCase();
 };
 
-export const apiErrMsg = (err: unknown, fallback: string): string => {
+export const apiErrMsg = (
+  err: unknown,
+  fallback: string,
+  translateError?: (code: string) => string | undefined,
+): string => {
   const e = err as {
     response?: { data?: { error?: string } };
     message?: string;
   };
-  const message = e?.response?.data?.error ?? e?.message ?? fallback;
+  const code = e?.response?.data?.error;
+  const message = (typeof code === "string" ? translateError?.(code) : undefined)
+    ?? code ?? e?.message ?? fallback;
   const id = axios.isAxiosError(err) ? err.response?.headers?.["x-request-id"] : undefined;
   return typeof id === "string" && /^[a-f0-9]{32}$/i.test(id) ? message + " [" + id + "]" : message;
 };

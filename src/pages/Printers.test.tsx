@@ -6,9 +6,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LanguageProvider } from "@/lib/i18n";
 import PrinterPage from "./Printers";
 
-const { get, post, confirm } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), confirm: vi.fn() }));
+const { get, post, confirm, toast } = vi.hoisted(() => ({
+  get: vi.fn(), post: vi.fn(), confirm: vi.fn(), toast: vi.fn(),
+}));
 vi.mock("@/lib/api", () => ({ default: { get, post } }));
-vi.mock("@/components/ui-context", () => ({ useUi: () => ({ confirm, toast: vi.fn() }) }));
+vi.mock("@/components/ui-context", () => ({ useUi: () => ({ confirm, toast }) }));
 vi.mock("@/components/DocumentPreview", () => ({
   DocumentPreview: () => null,
   renderPdfToImages: vi.fn().mockResolvedValue({
@@ -25,6 +27,7 @@ function deferred<T>() {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  post.mockReset();
   vi.unstubAllGlobals();
 });
 
@@ -156,4 +159,41 @@ it("renders printing detail copy when active warning is a normal printing job", 
   expect(strongs).toEqual(["李四", "正在打印中"]);
   expect(container.textContent).toContain("查询到 李四 正在使用这台打印机。");
   expect(container.textContent).toContain("对方的任务貌似正在打印中，或是对方的任务打印时缺纸/卡纸导致任务阻塞，不建议插入任务。");
+});
+
+it.each([
+  [409, "manual_duplex_busy", "这台打印机正在处理另一项手动双面任务，请稍后重试。"],
+  [503, "manual_duplex_review_required", "无法确认双面打印结果，请联系运维核查后再试。"],
+])("shows a localized print submission error for HTTP %s (%s)", async (status, error, message) => {
+  get.mockImplementation((path: string) => {
+    if (path === "/jobs/supported-file-types") {
+      return Promise.resolve({ data: { supported_file_types: ["pdf"] } });
+    }
+    if (path.endsWith("/active-job-warning")) {
+      return Promise.resolve({ data: { active_job_warning: null } });
+    }
+    return Promise.resolve({ data: { id: "queue", name: "Office queue", duplex_mode: "manual" } });
+  });
+  post.mockImplementation((path: string) =>
+    path.startsWith("/jobs?")
+      ? Promise.reject({ response: { status, data: { error } } })
+      : Promise.resolve({ data: new Blob(), headers: {} }),
+  );
+  localStorage.setItem("lang", "zh");
+  render(
+    <LanguageProvider>
+      <MemoryRouter initialEntries={["/printers?id=queue"]}><PrinterPage /></MemoryRouter>
+    </LanguageProvider>,
+  );
+
+  const input = await screen.findByLabelText("上传文件");
+  fireEvent.change(input, { target: { files: [new File(["pdf"], "example.pdf", { type: "application/pdf" })] } });
+  const print = screen.getAllByRole("button", { name: "提交打印任务" })[0];
+  await waitFor(() => expect(print).toBeEnabled());
+  fireEvent.click(print);
+
+  await waitFor(() => expect(toast).toHaveBeenCalledWith({
+    message: `任务提交失败: ${message}`,
+    type: "error",
+  }));
 });
