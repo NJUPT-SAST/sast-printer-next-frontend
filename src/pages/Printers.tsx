@@ -127,6 +127,17 @@ function PrinterContent({ id }: { id: string | null }) {
   const { t } = useTranslation();
   const { toast, confirm } = useUi();
   const router = useNavigate();
+  const printErrorMessage = (err: unknown, fallback = t("error.submit")) =>
+    apiErrMsg(err, fallback, (code) => {
+      switch (code) {
+        case "manual_duplex_busy":
+          return t("printer.duplexBusy");
+        case "manual_duplex_review_required":
+          return t("printer.duplexReviewRequired");
+        case "duplex_first_side_pending":
+          return t("printer.duplexFirstSidePending");
+      }
+    });
 
   const [printer, setPrinter] = useState<PrinterInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1367,7 +1378,7 @@ function PrinterContent({ id }: { id: string | null }) {
       const fallback =
         errStatus === 403 ? t("printer.feishuForbidden") : t("error.submit");
       toast({
-        message: `${t("error.submit")}: ${apiErrMsg(err, fallback)}`,
+        message: `${t("error.submit")}: ${printErrorMessage(err, fallback)}`,
         type: "error",
       });
 
@@ -1475,7 +1486,7 @@ function PrinterContent({ id }: { id: string | null }) {
       track.batchCompleted("image", imageFiles.length, 1, 0);
     } catch (err: unknown) {
       toast({
-        message: `${t("error.submit")}: ${apiErrMsg(err, t("error.submit"))}`,
+        message: `${t("error.submit")}: ${printErrorMessage(err)}`,
         type: "error",
       });
       track.batchCompleted("image", imageFiles.length, 0, 1);
@@ -1609,7 +1620,7 @@ function PrinterContent({ id }: { id: string | null }) {
       setIsJobsModalOpen(true);
     } catch (err: unknown) {
       toast({
-        message: `${t("error.submit")}: ${apiErrMsg(err, t("error.submit"))}`,
+        message: `${t("error.submit")}: ${printErrorMessage(err)}`,
         type: "error",
       });
     } finally {
@@ -1657,7 +1668,7 @@ function PrinterContent({ id }: { id: string | null }) {
           track.manualDuplexExtend(id || '', true);
         } catch (err: unknown) {
           toast({
-            message: `${t("error.submit")}: ${apiErrMsg(err, t("error.submit"))}`,
+            message: `${t("error.submit")}: ${printErrorMessage(err)}`,
             type: "error",
           });
           track.manualDuplexExtend(id || '', false, 'network');
